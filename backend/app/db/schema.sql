@@ -203,3 +203,82 @@ CREATE TABLE IF NOT EXISTS tournament_results (
     rank INTEGER NOT NULL,
     PRIMARY KEY (tournament_id, symbol)
 );
+
+-- =====================================================
+-- DAILY PRICES (historical adjusted close from FMP)
+-- =====================================================
+CREATE TABLE IF NOT EXISTS daily_prices (
+    symbol VARCHAR(20) NOT NULL,
+    price_date DATE NOT NULL,
+    adj_close NUMERIC(12,4) NOT NULL,
+    PRIMARY KEY (symbol, price_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dp_symbol ON daily_prices(symbol);
+CREATE INDEX IF NOT EXISTS idx_dp_date ON daily_prices(price_date);
+
+-- =====================================================
+-- BACKTEST RUNS (metadata per execution)
+-- =====================================================
+CREATE TABLE IF NOT EXISTS backtest_runs (
+    id SERIAL PRIMARY KEY,
+    run_date TIMESTAMPTZ DEFAULT NOW(),
+    params JSONB NOT NULL DEFAULT '{}',
+    status VARCHAR(20) NOT NULL DEFAULT 'running',
+    symbol_count INTEGER,
+    observation_count INTEGER,
+    error_message TEXT
+);
+
+-- =====================================================
+-- BACKTEST OBSERVATIONS (one row per stock per eval date)
+-- =====================================================
+CREATE TABLE IF NOT EXISTS backtest_observations (
+    id BIGSERIAL PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES backtest_runs(id) ON DELETE CASCADE,
+    symbol VARCHAR(20) NOT NULL,
+    eval_date DATE NOT NULL,
+    close_price NUMERIC(12,4),
+
+    ev_ebit NUMERIC(12,4),
+    price_gross_profit NUMERIC(12,4),
+    price_sales NUMERIC(12,4),
+
+    ev_ebit_zscore NUMERIC(8,4),
+    price_gross_profit_zscore NUMERIC(8,4),
+    price_sales_zscore NUMERIC(8,4),
+
+    price_zscore NUMERIC(8,4),
+    price_percentile NUMERIC(8,4),
+
+    rsi_14 NUMERIC(8,4),
+    drawdown_from_ath NUMERIC(8,4),
+    price_vs_200d_ma NUMERIC(8,4),
+    momentum_63d NUMERIC(8,4),
+    momentum_126d NUMERIC(8,4),
+
+    forward_return NUMERIC(8,4),
+
+    UNIQUE (run_id, symbol, eval_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bo_run ON backtest_observations(run_id);
+
+-- =====================================================
+-- BACKTEST QUINTILES (pre-aggregated signal results)
+-- =====================================================
+CREATE TABLE IF NOT EXISTS backtest_quintiles (
+    id BIGSERIAL PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES backtest_runs(id) ON DELETE CASCADE,
+    signal_name VARCHAR(40) NOT NULL,
+    quintile INTEGER NOT NULL CHECK (quintile BETWEEN 1 AND 10),
+    observation_count INTEGER NOT NULL,
+    mean_forward_return NUMERIC(8,4),
+    median_forward_return NUMERIC(8,4),
+    min_signal_value NUMERIC(12,4),
+    max_signal_value NUMERIC(12,4),
+
+    UNIQUE (run_id, signal_name, quintile)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bq_run ON backtest_quintiles(run_id);

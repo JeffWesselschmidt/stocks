@@ -234,3 +234,32 @@ export interface TournamentResultsResponse {
   status: string;
   results: TournamentResultRow[];
 }
+
+// ---------------------------------------------------------------------------
+// Backtest
+// ---------------------------------------------------------------------------
+
+export interface BacktestRunSummary {
+  id: number;
+  run_date: string;
+  params: Record<string, unknown>;
+  status: string;
+  symbol_count: number | null;
+  observation_count: number | null;
+  error_message: string | null;
+}
+
+export interface BacktestQuintile {
+  signal_name: string;
+  quintile: number;
+  observation_count: number;
+  mean_forward_return: number | null;
+  median_forward_return: number | null;
+  min_signal_value: number | null;
+  max_signal_value: number | null;
+}
+
+export interface BacktestResultsResponse {
+  run: BacktestRunSummary;
+  signals: Record<string, BacktestQuintile[]>;
+}

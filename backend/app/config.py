@@ -30,6 +30,13 @@ class Settings:
             return url.replace("postgres://", "postgresql://")
         return url
 
+    smtp_host: str = os.getenv("SMTP_HOST", "smtp.gmail.com")
+    smtp_port: int = int(os.getenv("SMTP_PORT", "587"))
+    smtp_user: str = os.getenv("SMTP_USER", "")
+    smtp_password: str = os.getenv("SMTP_PASSWORD", "")
+    smtp_from: str = os.getenv("SMTP_FROM", "")
+    alert_recipient: str = os.getenv("ALERT_RECIPIENT", "")
+
     cors_origins: list[str] = None  # type: ignore
 
     def __post_init__(self):

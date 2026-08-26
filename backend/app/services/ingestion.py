@@ -307,6 +307,7 @@ class IngestionServiceSync:
                     )
             conn.commit()
             logger.info("Upserted %d symbols", len(filtered))
+
         finally:
             conn.close()
 
@@ -391,6 +392,35 @@ class IngestionServiceSync:
                     (symbol, job_type, status, error),
                 )
             conn.commit()
+        finally:
+            conn.close()
+
+    def ingest_prices(self, symbol: str):
+        """Fetch and upsert daily adjusted close prices for a symbol."""
+        prices = self.fmp.get_historical_prices(symbol, from_date="2000-01-01")
+        if not prices:
+            logger.warning("No price data for %s", symbol)
+            return 0
+
+        conn = self._conn()
+        try:
+            with conn.cursor() as cur:
+                count = 0
+                for p in prices:
+                    price_date = _parse_date(p.get("date"))
+                    adj_close = p.get("adjClose")
+                    if price_date and adj_close is not None:
+                        cur.execute(
+                            """INSERT INTO daily_prices (symbol, price_date, adj_close)
+                               VALUES (%s, %s, %s)
+                               ON CONFLICT (symbol, price_date) DO UPDATE SET
+                                 adj_close = EXCLUDED.adj_close""",
+                            (symbol, price_date, adj_close),
+                        )
+                        count += 1
+            conn.commit()
+            logger.info("%s: upserted %d price rows", symbol, count)
+            return count
         finally:
             conn.close()
 
