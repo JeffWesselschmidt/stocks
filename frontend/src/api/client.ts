@@ -7,6 +7,8 @@ import type {
   TournamentStartResponse,
   TournamentCurrentResponse,
   TournamentResultsResponse,
+  BacktestRunSummary,
+  BacktestResultsResponse,
 } from '../types';
 
 const BASE = '/api';
@@ -100,4 +102,20 @@ export async function pickTournamentWinner(
 
 export async function getTournamentResults(): Promise<TournamentResultsResponse> {
   return fetchJSON<TournamentResultsResponse>(`${BASE}/tournament/results`);
+}
+
+// ---------------------------------------------------------------------------
+// Backtest
+// ---------------------------------------------------------------------------
+
+export async function getBacktestRuns(): Promise<BacktestRunSummary[]> {
+  return fetchJSON<BacktestRunSummary[]>(`${BASE}/backtest/runs`);
+}
+
+export async function getBacktestResults(runId: number): Promise<BacktestResultsResponse> {
+  return fetchJSON<BacktestResultsResponse>(`${BASE}/backtest/results/${runId}`);
+}
+
+export async function getLatestBacktest(): Promise<BacktestResultsResponse> {
+  return fetchJSON<BacktestResultsResponse>(`${BASE}/backtest/latest`);
 }

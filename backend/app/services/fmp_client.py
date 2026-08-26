@@ -26,7 +26,10 @@ class _RateLimiter:
 
     def __init__(self, requests_per_minute: int):
         self.rpm = requests_per_minute
-        self.tokens = float(requests_per_minute)
+        # Start empty, not full.  A full bucket lets the first `rpm` calls fire
+        # with no spacing at all, which overruns FMP's window and earns a burst
+        # of 429s in the opening minute of a bulk run.
+        self.tokens = 0.0
         self.max_tokens = float(requests_per_minute)
         self.last_refill = time.monotonic()
         self._lock = asyncio.Lock()
@@ -57,7 +60,10 @@ class _SyncRateLimiter:
 
     def __init__(self, requests_per_minute: int):
         self.rpm = requests_per_minute
-        self.tokens = float(requests_per_minute)
+        # Start empty, not full.  A full bucket lets the first `rpm` calls fire
+        # with no spacing at all, which overruns FMP's window and earns a burst
+        # of 429s in the opening minute of a bulk run.
+        self.tokens = 0.0
         self.max_tokens = float(requests_per_minute)
         self.last_refill = time.monotonic()
 
@@ -117,6 +123,12 @@ class FMPClient:
             try:
                 resp = await client.get(url, params=params)
                 if resp.status_code == 429:
+                    if attempt == 3:
+                        # Out of retries.  Raise instead of falling out of the
+                        # loop -- returning None/[] here looks identical to
+                        # "no data at FMP", so the caller upserts zero rows and
+                        # marks the symbol complete with statements missing.
+                        resp.raise_for_status()
                     wait = 2 ** attempt * 2
                     logger.warning("429 rate limited, backing off %ds", wait)
                     await asyncio.sleep(wait)
@@ -200,6 +212,52 @@ class FMPClient:
             "enterprise-values", {"symbol": symbol, "period": period, "limit": limit}
         )
 
+    # ----- Historical prices -----
+
+    async def get_historical_prices(
+        self, symbol: str, from_date: str | None = None, to_date: str | None = None
+    ) -> list[dict]:
+        """Get daily historical prices.
+
+        Uses /api/v3/historical-price-full/{symbol} (not /stable/).
+        Returns list of dicts with keys: date, adjClose, close, open, high, low, volume.
+        """
+        url = f"{self.base_url}/api/v3/historical-price-full/{symbol}"
+        params: dict[str, Any] = {"apikey": self.api_key}
+        if from_date:
+            params["from"] = from_date
+        if to_date:
+            params["to"] = to_date
+
+        client = await self._get_client()
+        for attempt in range(4):
+            await self._limiter.acquire()
+            try:
+                resp = await client.get(url, params=params, timeout=30.0)
+                if resp.status_code == 429:
+                    if attempt == 3:
+                        # Out of retries.  Raise instead of falling out of the
+                        # loop -- returning None/[] here looks identical to
+                        # "no data at FMP", so the caller upserts zero rows and
+                        # marks the symbol complete with statements missing.
+                        resp.raise_for_status()
+                    wait = 2 ** attempt * 2
+                    logger.warning("429 rate limited, backing off %ds", wait)
+                    await asyncio.sleep(wait)
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                return data.get("historical", [])
+            except httpx.HTTPStatusError:
+                raise
+            except httpx.HTTPError as e:
+                if attempt == 3:
+                    raise
+                wait = 2 ** attempt
+                logger.warning("HTTP error (attempt %d): %s – retrying in %ds", attempt + 1, e, wait)
+                await asyncio.sleep(wait)
+        return []
+
     # ----- Search -----
 
     async def search_symbol(self, query: str, limit: int = 10) -> list[dict]:
@@ -242,6 +300,12 @@ class FMPClientSync:
             try:
                 resp = httpx.get(url, params=params, timeout=30.0)
                 if resp.status_code == 429:
+                    if attempt == 3:
+                        # Out of retries.  Raise instead of falling out of the
+                        # loop -- returning None/[] here looks identical to
+                        # "no data at FMP", so the caller upserts zero rows and
+                        # marks the symbol complete with statements missing.
+                        resp.raise_for_status()
                     wait = 2 ** attempt * 2
                     logger.warning("429 rate limited, backing off %ds", wait)
                     time.sleep(wait)
@@ -289,6 +353,45 @@ class FMPClientSync:
 
     def get_enterprise_values(self, symbol: str, period: str = "quarter", limit: int = 60) -> list[dict]:
         return self._request("enterprise-values", {"symbol": symbol, "period": period, "limit": limit})
+
+    def get_historical_prices(
+        self, symbol: str, from_date: str | None = None, to_date: str | None = None
+    ) -> list[dict]:
+        """Get daily historical prices. Uses /api/v3/historical-price-full/{symbol}."""
+        url = f"{self.base_url}/api/v3/historical-price-full/{symbol}"
+        params: dict[str, Any] = {"apikey": self.api_key}
+        if from_date:
+            params["from"] = from_date
+        if to_date:
+            params["to"] = to_date
+
+        for attempt in range(4):
+            self._limiter.acquire()
+            try:
+                resp = httpx.get(url, params=params, timeout=30.0)
+                if resp.status_code == 429:
+                    if attempt == 3:
+                        # Out of retries.  Raise instead of falling out of the
+                        # loop -- returning None/[] here looks identical to
+                        # "no data at FMP", so the caller upserts zero rows and
+                        # marks the symbol complete with statements missing.
+                        resp.raise_for_status()
+                    wait = 2 ** attempt * 2
+                    logger.warning("429 rate limited, backing off %ds", wait)
+                    time.sleep(wait)
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                return data.get("historical", [])
+            except httpx.HTTPStatusError:
+                raise
+            except httpx.HTTPError as e:
+                if attempt == 3:
+                    raise
+                wait = 2 ** attempt
+                logger.warning("HTTP error (attempt %d): %s – retrying in %ds", attempt + 1, e, wait)
+                time.sleep(wait)
+        return []
 
     def search_symbol(self, query: str, limit: int = 10) -> list[dict]:
         return self._request("search-symbol", {"query": query, "limit": limit})

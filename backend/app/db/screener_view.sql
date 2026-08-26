@@ -20,11 +20,26 @@ WITH
 -- =============================================================
 
 active_symbols AS (
-  SELECT symbol
-  FROM quarterly_income
-  WHERE symbol NOT LIKE '%-%'          -- exclude preferred / warrants / units
-  GROUP BY symbol
-  HAVING MAX(period_end_date) >= CURRENT_DATE - INTERVAL '2 years'
+  SELECT qi.symbol
+  FROM quarterly_income qi
+  LEFT JOIN companies c ON c.symbol = qi.symbol
+  -- Exclude warrants, units, rights and preferred shares.  FMP tags all of
+  -- these as type='stock', and they carry the PARENT company's financials,
+  -- so leaving them in creates duplicate rows competing with the real ticker.
+  -- Ordinary class shares (BRK-B, HEI-A, LEN-B) are kept.
+  WHERE qi.symbol !~ '(-P[A-Z]?$|-WT[A-Z]?$|-UN$|-R[A-Z]?$|^[A-Z]{4}[WUR]$)'
+  -- Bonds, notes, debentures and preferred wrappers whose ticker shape is
+  -- indistinguishable from common stock (STRC, RILYZ, ENJ).  Matched on name.
+  -- Deliberately NOT matching bare 'preferred' ("Preferred Bank" is a real
+  -- bank) nor bare 'American Depositary Shares' (ARM, PONY are real ADRs).
+    AND COALESCE(c.name, '') !~* '(preferred stock|preferred share'
+        '|cumulative (redeemable|perpetual|convertible)'
+        '|first mortgage bond|senior note|subordinated (note|debenture)'
+        '|[0-9](\.[0-9]+)?% series'
+        '|\mwarrants?\M|\mwt exp\M|\mrights?\M|\munits?\M'
+        '|depositary shares[^.]*\m(preferred|cumulative)\M)'
+  GROUP BY qi.symbol
+  HAVING MAX(qi.period_end_date) >= CURRENT_DATE - INTERVAL '2 years'
 ),
 
 -- =============================================================

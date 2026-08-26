@@ -3,6 +3,7 @@ import SearchBar from './components/SearchBar';
 import SymbolPage from './pages/SymbolPage';
 import ScreenerPage from './pages/ScreenerPage';
 import TournamentPage from './pages/TournamentPage';
+import BacktestPage from './pages/BacktestPage';
 
 function Layout() {
   const navigate = useNavigate();
@@ -26,6 +27,12 @@ function Layout() {
             className="text-sm font-medium text-gray-600 hover:text-red-700 shrink-0"
           >
             Screener
+          </Link>
+          <Link
+            to="/backtest"
+            className="text-sm font-medium text-gray-600 hover:text-red-700 shrink-0"
+          >
+            Backtest
           </Link>
         </div>
       </header>
@@ -77,6 +84,7 @@ export default function App() {
           <Route path="symbol/:symbol" element={<SymbolPage />} />
           <Route path="screener" element={<ScreenerPage />} />
           <Route path="tournament" element={<TournamentPage />} />
+          <Route path="backtest" element={<BacktestPage />} />
         </Route>
       </Routes>
     </BrowserRouter>

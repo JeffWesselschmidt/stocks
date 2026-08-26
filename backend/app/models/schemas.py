@@ -252,3 +252,32 @@ class SavedScreen(BaseModel):
     name: str
     filters: dict[str, str]
     created_at: str
+
+
+# ---------------------------------------------------------------------------
+# Backtest
+# ---------------------------------------------------------------------------
+
+class BacktestRunSummary(BaseModel):
+    id: int
+    run_date: str
+    params: dict
+    status: str
+    symbol_count: int | None = None
+    observation_count: int | None = None
+    error_message: str | None = None
+
+
+class BacktestQuintile(BaseModel):
+    signal_name: str
+    quintile: int
+    observation_count: int
+    mean_forward_return: float | None = None
+    median_forward_return: float | None = None
+    min_signal_value: float | None = None
+    max_signal_value: float | None = None
+
+
+class BacktestResultsResponse(BaseModel):
+    run: BacktestRunSummary
+    signals: dict[str, list[BacktestQuintile]]

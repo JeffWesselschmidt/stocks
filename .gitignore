@@ -24,3 +24,10 @@ frontend/dist/
 # OS
 .DS_Store
 Thumbs.db
+
+# Generated output
+logs/
+reports/
+
+# Claude Code (machine-local)
+.claude/settings.local.json

@@ -44,6 +44,9 @@ from backend.app.models.schemas import (
     TournamentPick,
     TournamentResultsResponse,
     TournamentResultRow,
+    BacktestRunSummary,
+    BacktestQuintile,
+    BacktestResultsResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -895,3 +898,90 @@ async def delete_screen(screen_id: int):
         )
     if result == "DELETE 0":
         raise HTTPException(404, "Screen not found")
+
+
+# =====================================================
+# Backtest
+# =====================================================
+
+@router.get("/backtest/runs", response_model=list[BacktestRunSummary])
+async def list_backtest_runs():
+    """List all backtest runs, newest first."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM backtest_runs ORDER BY run_date DESC LIMIT 20"
+        )
+    return [
+        BacktestRunSummary(
+            id=r["id"],
+            run_date=r["run_date"].isoformat(),
+            params=json.loads(r["params"]) if isinstance(r["params"], str) else (dict(r["params"]) if r["params"] else {}),
+            status=r["status"],
+            symbol_count=r["symbol_count"],
+            observation_count=r["observation_count"],
+            error_message=r["error_message"],
+        )
+        for r in rows
+    ]
+
+
+@router.get("/backtest/results/{run_id}", response_model=BacktestResultsResponse)
+async def get_backtest_results(run_id: int):
+    """Get quintile analysis for a specific backtest run."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        run = await conn.fetchrow(
+            "SELECT * FROM backtest_runs WHERE id = $1", run_id
+        )
+        if not run:
+            raise HTTPException(404, "Backtest run not found")
+
+        quintiles = await conn.fetch(
+            """SELECT signal_name, quintile, observation_count,
+                      mean_forward_return, median_forward_return,
+                      min_signal_value, max_signal_value
+               FROM backtest_quintiles
+               WHERE run_id = $1
+               ORDER BY signal_name, quintile""",
+            run_id,
+        )
+
+    signals: dict[str, list[BacktestQuintile]] = {}
+    for r in quintiles:
+        q = BacktestQuintile(
+            signal_name=r["signal_name"],
+            quintile=r["quintile"],
+            observation_count=r["observation_count"],
+            mean_forward_return=float(r["mean_forward_return"]) if r["mean_forward_return"] is not None else None,
+            median_forward_return=float(r["median_forward_return"]) if r["median_forward_return"] is not None else None,
+            min_signal_value=float(r["min_signal_value"]) if r["min_signal_value"] is not None else None,
+            max_signal_value=float(r["max_signal_value"]) if r["max_signal_value"] is not None else None,
+        )
+        signals.setdefault(r["signal_name"], []).append(q)
+
+    return BacktestResultsResponse(
+        run=BacktestRunSummary(
+            id=run["id"],
+            run_date=run["run_date"].isoformat(),
+            params=json.loads(run["params"]) if isinstance(run["params"], str) else (dict(run["params"]) if run["params"] else {}),
+            status=run["status"],
+            symbol_count=run["symbol_count"],
+            observation_count=run["observation_count"],
+            error_message=run["error_message"],
+        ),
+        signals=signals,
+    )
+
+
+@router.get("/backtest/latest", response_model=BacktestResultsResponse)
+async def get_latest_backtest():
+    """Get results for the most recent completed backtest run."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        run = await conn.fetchrow(
+            "SELECT id FROM backtest_runs WHERE status = 'complete' ORDER BY run_date DESC LIMIT 1"
+        )
+    if not run:
+        raise HTTPException(404, "No completed backtest runs")
+    return await get_backtest_results(run["id"])
