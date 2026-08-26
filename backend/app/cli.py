@@ -233,6 +233,55 @@ def ingest_prices(limit: int, force: bool, universe: str):
     click.echo(f"Done in {elapsed:.0f}s. {success} succeeded, {errors} errors out of {total}.")
 
 
+@cli.command("refresh-profiles")
+@click.option("--limit", default=0, help="Max symbols to process (0 = all)")
+def refresh_profiles(limit: int):
+    """Refresh company profiles (market cap, exchange, sector) for active symbols.
+
+    Market cap moves daily, so this is worth rerunning; it is one API call per
+    symbol.  Deliberately does NOT advance companies.last_updated, which is the
+    freshness marker ingest-fundamentals --stale-before selects on.
+    """
+    import psycopg2
+    import psycopg2.extras
+
+    svc = _get_service()
+
+    conn = psycopg2.connect(settings.database_url)
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT symbol FROM symbols WHERE is_active = TRUE ORDER BY symbol"
+            )
+            symbols = [r["symbol"] for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+    if limit > 0:
+        symbols = symbols[:limit]
+
+    total = len(symbols)
+    click.echo(f"Refreshing {total} profiles...")
+
+    success = 0
+    errors = 0
+    start = time.time()
+    for i, sym in enumerate(symbols, 1):
+        try:
+            svc.ingest_profile(sym, touch_last_updated=False)
+            success += 1
+        except Exception as e:
+            errors += 1
+            logger.error("%s: %s", sym, e)
+        if i % 100 == 0 or i == total:
+            elapsed = time.time() - start
+            rate = i / elapsed * 60 if elapsed > 0 else 0
+            click.echo(f"  [{i}/{total}] {success} ok, {errors} errors, {rate:.0f} symbols/min")
+
+    elapsed = time.time() - start
+    click.echo(f"Done in {elapsed:.0f}s. {success} succeeded, {errors} errors out of {total}.")
+
+
 @cli.command("refresh-screener")
 def refresh_screener():
     """Refresh the screener_metrics materialized view.

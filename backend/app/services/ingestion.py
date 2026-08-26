@@ -18,6 +18,13 @@ from backend.app.services.fmp_client import FMPClient, FMPClientSync
 
 logger = logging.getLogger(__name__)
 
+# NOTE: /stable/profile field names differ from the legacy /api/v3 ones.
+# Market cap is `marketCap` (not `mktCap`) and the exchange code is `exchange`
+# (not `exchangeShortName`).  Reading the old names returned None silently, so
+# companies.market_cap was NULL for every row until 2026-08-24.  `.get()` on a
+# renamed key cannot fail loudly -- verify against a live response when
+# touching this mapping.
+
 # How many hours before we consider stored data stale
 FRESHNESS_HOURS = 24
 
@@ -243,12 +250,12 @@ class IngestionService:
                      market_cap = EXCLUDED.market_cap, last_updated = NOW()""",
                 symbol,
                 profile.get("companyName"),
-                profile.get("exchangeShortName"),
+                profile.get("exchange"),
                 profile.get("sector"),
                 profile.get("industry"),
                 profile.get("currency", "USD"),
                 profile.get("description"),
-                profile.get("mktCap"),
+                profile.get("marketCap"),
             )
 
     async def ingest_fundamentals(self, symbol: str):
@@ -400,7 +407,15 @@ class IngestionServiceSync:
 
         return len(filtered)
 
-    def ingest_profile(self, symbol: str):
+    def ingest_profile(self, symbol: str, touch_last_updated: bool = True):
+        """Fetch and store the company profile.
+
+        companies.last_updated doubles as the freshness marker that
+        ingest-fundamentals --stale-before selects on, so a profile-only sweep
+        must pass touch_last_updated=False.  Otherwise refreshing market caps
+        would stamp every row and make the next fundamentals resume skip the
+        entire universe.
+        """
         profile = self.fmp.get_profile(symbol)
         if not profile:
             logger.warning("No profile for %s", symbol)
@@ -416,16 +431,18 @@ class IngestionServiceSync:
                          name = EXCLUDED.name, exchange = EXCLUDED.exchange,
                          sector = EXCLUDED.sector, industry = EXCLUDED.industry,
                          currency = EXCLUDED.currency, description = EXCLUDED.description,
-                         market_cap = EXCLUDED.market_cap, last_updated = NOW()""",
+                         market_cap = EXCLUDED.market_cap,
+                         last_updated = CASE WHEN %s THEN NOW() ELSE companies.last_updated END""",
                     (
                         symbol,
                         profile.get("companyName"),
-                        profile.get("exchangeShortName"),
+                        profile.get("exchange"),
                         profile.get("sector"),
                         profile.get("industry"),
                         profile.get("currency", "USD"),
                         profile.get("description"),
-                        profile.get("mktCap"),
+                        profile.get("marketCap"),
+                        touch_last_updated,
                     ),
                 )
             conn.commit()
