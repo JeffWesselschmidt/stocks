@@ -6,6 +6,7 @@ normalization and upsert logic.
 """
 
 import logging
+import re
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -19,6 +20,35 @@ logger = logging.getLogger(__name__)
 
 # How many hours before we consider stored data stale
 FRESHNESS_HOURS = 24
+
+
+# FMP's stock list reports warrants, units, rights and preferred shares with
+# type='stock', so the type filter alone cannot exclude them.  Match on ticker
+# shape instead.  Ordinary class shares (BRK-B, HEI-A, LEN-B) are deliberately
+# kept -- they are real common stock.  The suffix rule requires a 5-character
+# ticker so genuine 4-letter names ending in W/U/R (SNOW, GROW, FLOW) are safe.
+# Single source of truth -- the syntax is valid for both Python's re and
+# PostgreSQL's POSIX operator, so the same string drives the in-process filter
+# and the retirement UPDATE.  Keep it in sync with screener_view.sql.
+NON_COMMON_TICKER_PATTERN = (
+    r"(-P[A-Z]?$"        # preferred:  RNR-PE, ABR-PB
+    r"|-WT[A-Z]?$"       # warrant:    AEVA-WT
+    r"|-UN$"             # unit:       PIPP-UN
+    r"|-R[A-Z]?$"        # right
+    r"|^[A-Z]{4}[WUR]$)" # suffix warrant/unit/right: ABLLW, VCVCU, LAXXR
+)
+NON_COMMON_TICKER_RE = re.compile(NON_COMMON_TICKER_PATTERN)
+
+# Security types worth ingesting.  FMP's 'trust' bucket is mostly REITs, which
+# are ordinary investable equity with real fundamentals; 'etf' and 'fund' are
+# not and stay out.
+ACCEPTED_SECURITY_TYPES = ("stock", "trust")
+
+
+def is_common_stock(symbol: str) -> bool:
+    """True if the ticker looks like ordinary common stock (not a warrant,
+    unit, right or preferred share)."""
+    return not NON_COMMON_TICKER_RE.search(symbol or "")
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +110,15 @@ def _parse_date(val: Any):
     return val
 
 
+# eps_basic / eps_diluted are NUMERIC(12,4), so nothing at or above 1e8 can be
+# stored.  FMP sometimes reports restated pre-reverse-split EPS in the billions
+# (XTIA: 1,032,750,003).  Letting that reach the INSERT aborts the whole symbol
+# -- GMGI lost all 60 quarters over one bad number -- so null the offending
+# value and keep the rest of the row.  The screener already tolerates NULL eps.
+NUMERIC_12_4_LIMIT = 1e8
+BOUNDED_COLUMNS = frozenset({"eps_basic", "eps_diluted"})
+
+
 def _normalize_row(raw: dict, field_map: dict, symbol: str) -> dict:
     """Normalize an FMP response row into our DB column names."""
     row = {"symbol": symbol}
@@ -92,7 +131,18 @@ def _normalize_row(raw: dict, field_map: dict, symbol: str) -> dict:
     row["filing_date"] = _parse_date(raw.get("fillingDate") or raw.get("filingDate") or raw.get("acceptedDate"))
 
     for fmp_key, db_col in field_map.items():
-        row[db_col] = raw.get(fmp_key)
+        value = raw.get(fmp_key)
+        if value is not None and db_col in BOUNDED_COLUMNS:
+            try:
+                if abs(float(value)) >= NUMERIC_12_4_LIMIT:
+                    logger.warning(
+                        "%s %s: %s=%s exceeds column range, storing NULL",
+                        symbol, row["period_end_date"], db_col, value,
+                    )
+                    value = None
+            except (TypeError, ValueError):
+                value = None
+        row[db_col] = value
 
     return row
 
@@ -286,12 +336,20 @@ class IngestionServiceSync:
     def ingest_universe(self, exchanges: tuple[str, ...] = ("NYSE", "NASDAQ")):
         """Fetch all symbols from FMP and upsert into symbols table."""
         all_symbols = self.fmp.get_stock_list()
-        filtered = [
+        # FMP reclassified many REITs from type='stock' to type='trust'
+        # (O, FRT, RYN, ABR, DHC), so accepting only 'stock' silently drops
+        # them.  'etf' and 'fund' stay excluded.
+        on_exchange = [
             s for s in all_symbols
             if s.get("exchangeShortName") in exchanges
-            and s.get("type", "stock") == "stock"
+            and s.get("type", "stock") in ACCEPTED_SECURITY_TYPES
         ]
-        logger.info("Fetched %d symbols (%d after filtering to %s)", len(all_symbols), len(filtered), exchanges)
+        filtered = [s for s in on_exchange if is_common_stock(s.get("symbol", ""))]
+        logger.info(
+            "Fetched %d symbols (%d on %s, %d after dropping %d warrants/units/rights/preferreds)",
+            len(all_symbols), len(on_exchange), exchanges,
+            len(filtered), len(on_exchange) - len(filtered),
+        )
 
         conn = self._conn()
         try:
@@ -308,6 +366,35 @@ class IngestionServiceSync:
             conn.commit()
             logger.info("Upserted %d symbols", len(filtered))
 
+            # ---- Retire symbols that should no longer be ingested ----
+            # Without this the table only ever grows: ON CONFLICT sets
+            # is_active = TRUE but nothing ever sets it FALSE, so warrants
+            # ingested before the ticker filter existed keep getting pulled.
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM symbols WHERE is_active")
+                active_before = cur.fetchone()[0]
+
+                # (a) Shape-based.  Always safe -- driven by the pattern, not
+                # by what this particular API response happened to contain.
+                cur.execute(
+                    """UPDATE symbols SET is_active = FALSE, updated_at = NOW()
+                       WHERE is_active AND symbol ~ %s""",
+                    (NON_COMMON_TICKER_PATTERN,),
+                )
+                retired_shape = cur.rowcount
+
+                # Deliberately NOT retiring symbols merely absent from this
+                # response.  A vendor reclassification is indistinguishable
+                # from a delisting here -- when FMP moved REITs to
+                # type='trust', absence-based retirement would have killed O,
+                # FRT, RYN and ABR while they were still actively trading.
+                # Wrongly retiring a live name is silent and permanent;
+                # keeping a dead one costs four wasted API calls.
+            conn.commit()
+            logger.info(
+                "Retired %d non-common tickers (active before: %d)",
+                retired_shape, active_before,
+            )
         finally:
             conn.close()
 
@@ -406,9 +493,19 @@ class IngestionServiceSync:
         try:
             with conn.cursor() as cur:
                 count = 0
+                skipped = 0
                 for p in prices:
                     price_date = _parse_date(p.get("date"))
                     adj_close = p.get("adjClose")
+                    # adj_close is NUMERIC(12,4) NOT NULL, so an out-of-range bar
+                    # cannot be stored as NULL -- skip it.  Serial reverse-splitters
+                    # (ADTX) have split-adjusted prices from years ago in the
+                    # millions; dropping those bars loses nothing a 504-day
+                    # percentile or a 10-year backtest would use, whereas letting
+                    # one through aborts the symbol's entire price series.
+                    if adj_close is not None and abs(float(adj_close)) >= NUMERIC_12_4_LIMIT:
+                        skipped += 1
+                        continue
                     if price_date and adj_close is not None:
                         cur.execute(
                             """INSERT INTO daily_prices (symbol, price_date, adj_close)
@@ -419,6 +516,10 @@ class IngestionServiceSync:
                         )
                         count += 1
             conn.commit()
+            if skipped:
+                logger.warning(
+                    "%s: skipped %d price bars exceeding column range", symbol, skipped
+                )
             logger.info("%s: upserted %d price rows", symbol, count)
             return count
         finally:

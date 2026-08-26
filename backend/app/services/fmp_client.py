@@ -26,7 +26,10 @@ class _RateLimiter:
 
     def __init__(self, requests_per_minute: int):
         self.rpm = requests_per_minute
-        self.tokens = float(requests_per_minute)
+        # Start empty, not full.  A full bucket lets the first `rpm` calls fire
+        # with no spacing at all, which overruns FMP's window and earns a burst
+        # of 429s in the opening minute of a bulk run.
+        self.tokens = 0.0
         self.max_tokens = float(requests_per_minute)
         self.last_refill = time.monotonic()
         self._lock = asyncio.Lock()
@@ -57,7 +60,10 @@ class _SyncRateLimiter:
 
     def __init__(self, requests_per_minute: int):
         self.rpm = requests_per_minute
-        self.tokens = float(requests_per_minute)
+        # Start empty, not full.  A full bucket lets the first `rpm` calls fire
+        # with no spacing at all, which overruns FMP's window and earns a burst
+        # of 429s in the opening minute of a bulk run.
+        self.tokens = 0.0
         self.max_tokens = float(requests_per_minute)
         self.last_refill = time.monotonic()
 
@@ -117,6 +123,12 @@ class FMPClient:
             try:
                 resp = await client.get(url, params=params)
                 if resp.status_code == 429:
+                    if attempt == 3:
+                        # Out of retries.  Raise instead of falling out of the
+                        # loop -- returning None/[] here looks identical to
+                        # "no data at FMP", so the caller upserts zero rows and
+                        # marks the symbol complete with statements missing.
+                        resp.raise_for_status()
                     wait = 2 ** attempt * 2
                     logger.warning("429 rate limited, backing off %ds", wait)
                     await asyncio.sleep(wait)
@@ -223,6 +235,12 @@ class FMPClient:
             try:
                 resp = await client.get(url, params=params, timeout=30.0)
                 if resp.status_code == 429:
+                    if attempt == 3:
+                        # Out of retries.  Raise instead of falling out of the
+                        # loop -- returning None/[] here looks identical to
+                        # "no data at FMP", so the caller upserts zero rows and
+                        # marks the symbol complete with statements missing.
+                        resp.raise_for_status()
                     wait = 2 ** attempt * 2
                     logger.warning("429 rate limited, backing off %ds", wait)
                     await asyncio.sleep(wait)
@@ -282,6 +300,12 @@ class FMPClientSync:
             try:
                 resp = httpx.get(url, params=params, timeout=30.0)
                 if resp.status_code == 429:
+                    if attempt == 3:
+                        # Out of retries.  Raise instead of falling out of the
+                        # loop -- returning None/[] here looks identical to
+                        # "no data at FMP", so the caller upserts zero rows and
+                        # marks the symbol complete with statements missing.
+                        resp.raise_for_status()
                     wait = 2 ** attempt * 2
                     logger.warning("429 rate limited, backing off %ds", wait)
                     time.sleep(wait)
@@ -346,6 +370,12 @@ class FMPClientSync:
             try:
                 resp = httpx.get(url, params=params, timeout=30.0)
                 if resp.status_code == 429:
+                    if attempt == 3:
+                        # Out of retries.  Raise instead of falling out of the
+                        # loop -- returning None/[] here looks identical to
+                        # "no data at FMP", so the caller upserts zero rows and
+                        # marks the symbol complete with statements missing.
+                        resp.raise_for_status()
                     wait = 2 ** attempt * 2
                     logger.warning("429 rate limited, backing off %ds", wait)
                     time.sleep(wait)

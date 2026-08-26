@@ -49,11 +49,24 @@ def ingest_universe():
 @cli.command("ingest-fundamentals")
 @click.option("--limit", default=0, help="Max symbols to process (0 = all)")
 @click.option("--force", is_flag=True, help="Re-ingest even if data is fresh")
-def ingest_fundamentals(limit: int, force: bool):
+@click.option(
+    "--stale-before",
+    default=None,
+    metavar="DATE",
+    help="Re-ingest symbols not refreshed since DATE (YYYY-MM-DD). "
+         "Unlike --force this IS resumable: rerun with the same date to pick "
+         "up where an interrupted run left off.",
+)
+def ingest_fundamentals(limit: int, force: bool, stale_before: str | None):
     """Bulk-ingest quarterly fundamentals for all symbols in the universe.
 
     Resumable: skips symbols already marked 'complete' in ingestion_state
     unless --force is set.
+
+    --force is NOT resumable -- it selects every active symbol every time, so
+    an interrupted run restarts from the beginning.  For a full refresh that
+    can survive a crash, use --stale-before instead: it selects on
+    companies.last_updated, which advances as each symbol succeeds.
     """
     import psycopg2
     import psycopg2.extras
@@ -64,7 +77,25 @@ def ingest_fundamentals(limit: int, force: bool):
     conn = psycopg2.connect(settings.database_url)
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            if force:
+            if stale_before:
+                # Also retry anything marked 'error'.  ingest_symbol writes the
+                # profile before the statements, so a symbol whose fundamentals
+                # failed still has companies.last_updated stamped to NOW() --
+                # selecting on that column alone would skip exactly the symbols
+                # that need repairing.
+                cur.execute(
+                    """SELECT s.symbol FROM symbols s
+                       LEFT JOIN companies c ON c.symbol = s.symbol
+                       LEFT JOIN ingestion_state i
+                         ON i.symbol = s.symbol AND i.job_type = 'fundamentals'
+                       WHERE s.is_active = TRUE
+                         AND (c.last_updated IS NULL
+                              OR c.last_updated < %s
+                              OR i.status = 'error')
+                       ORDER BY s.symbol""",
+                    (stale_before,),
+                )
+            elif force:
                 cur.execute("SELECT symbol FROM symbols WHERE is_active = TRUE ORDER BY symbol")
             else:
                 cur.execute(
@@ -89,7 +120,7 @@ def ingest_fundamentals(limit: int, force: bool):
 
     for i, sym in enumerate(symbols, 1):
         try:
-            svc.ingest_symbol(sym, force=force)
+            svc.ingest_symbol(sym, force=force or bool(stale_before))
             success += 1
         except Exception as e:
             errors += 1
@@ -118,12 +149,22 @@ def ingest_symbol(symbol: str, force: bool):
 @cli.command("ingest-prices")
 @click.option("--limit", default=0, help="Max symbols to process (0 = all)")
 @click.option("--force", is_flag=True, help="Re-ingest even if already done")
-@click.option("--universe", default="good", help="Universe: 'good' (default), 'all' (all with fundamentals)")
+@click.option(
+    "--universe",
+    default="good",
+    help="Universe: 'good' (default), 'screener' (everything ranked by screener_metrics), "
+         "'all' (any active symbol with fundamentals)",
+)
 def ingest_prices(limit: int, force: bool, universe: str):
     """Bulk-ingest daily historical prices.
 
     Resumable: skips symbols already marked 'complete' in ingestion_state
     for job_type='prices' unless --force is set.
+
+    'screener' is the useful universe for valuation work -- it matches exactly
+    the rows the screener ranks, so every screenable name gets a price series.
+    Both 'screener' and 'all' restrict to symbols.is_active, which keeps the
+    retired warrants and preferreds out of the price backfill.
     """
     import psycopg2
     import psycopg2.extras
@@ -133,8 +174,16 @@ def ingest_prices(limit: int, force: bool, universe: str):
     conn = psycopg2.connect(settings.database_url)
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            if universe == "all":
-                where_clause = "WHERE EXISTS (SELECT 1 FROM quarterly_income qi WHERE qi.symbol = c.symbol)"
+            if universe == "screener":
+                where_clause = (
+                    "WHERE EXISTS (SELECT 1 FROM screener_metrics sm WHERE sm.symbol = c.symbol) "
+                    "AND EXISTS (SELECT 1 FROM symbols s WHERE s.symbol = c.symbol AND s.is_active)"
+                )
+            elif universe == "all":
+                where_clause = (
+                    "WHERE EXISTS (SELECT 1 FROM quarterly_income qi WHERE qi.symbol = c.symbol) "
+                    "AND EXISTS (SELECT 1 FROM symbols s WHERE s.symbol = c.symbol AND s.is_active)"
+                )
             else:
                 where_clause = "WHERE c.rating = 'good'"
 
